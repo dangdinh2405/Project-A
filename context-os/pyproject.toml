@@ -1,0 +1,38 @@
+[project]
+name = "context-os"
+version = "0.1.0"
+description = "The Context OS - AI-powered codebase understanding system"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Context OS Team"}
+]
+keywords = ["ai", "codebase", "context", "llm", "rag"]
+
+dependencies = [
+    "pydantic>=2.0",
+    "pydantic-settings>=2.0",
+    "tree-sitter>=0.22",
+    "tree-sitter-python>=0.21",
+    "tree-sitter-javascript>=0.21",
+    "lancedb>=0.4.0",
+    "pyarrow>=14.0",
+    "kuzu>=0.4.0",
+    "google-generativeai>=0.8.0",
+    "radon>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-asyncio>=0.23",
+]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
