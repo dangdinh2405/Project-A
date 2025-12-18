@@ -34,7 +34,7 @@ except ImportError:
 
 # Legacy import for backward compatibility
 try:
-    import google.generativeai as genai
+    import google.genai as genai
     GENAI_AVAILABLE = True
 except ImportError:
     GENAI_AVAILABLE = False

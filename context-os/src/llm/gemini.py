@@ -9,17 +9,23 @@ from typing import Optional, List
 from .base import BaseLLM, LLMConfig
 
 try:
-    import google.generativeai as genai
+    from google import genai
+    from google.genai import types
     GENAI_AVAILABLE = True
 except ImportError:
-    GENAI_AVAILABLE = False
+    try:
+        import google.generativeai as genai
+        types = None
+        GENAI_AVAILABLE = True
+    except ImportError:
+        GENAI_AVAILABLE = False
 
 
 class GeminiLLM(BaseLLM):
     """
     LLM provider using Google Gemini API.
     
-    Requires: google-generativeai package and API key.
+    Requires: google-genai package and API key.
     
     Example:
         llm = GeminiLLM(api_key="your-key")
@@ -41,7 +47,7 @@ class GeminiLLM(BaseLLM):
             config: Optional LLMConfig
         """
         if not GENAI_AVAILABLE:
-            raise ImportError("google-generativeai package required")
+            raise ImportError("google-genai or google-generativeai package required")
         
         if config is None:
             config = LLMConfig(model=model)
@@ -51,9 +57,15 @@ class GeminiLLM(BaseLLM):
         self._api_key = api_key
         self._model_name = model
         
-        # Configure API
-        genai.configure(api_key=api_key)
-        self._model = genai.GenerativeModel(model)
+        # Use new google.genai API
+        if types is not None:
+            self._client = genai.Client(api_key=api_key)
+            self._use_new_api = True
+        else:
+            # Fallback to old API
+            genai.configure(api_key=api_key)
+            self._model = genai.GenerativeModel(model)
+            self._use_new_api = False
     
     @property
     def model_name(self) -> str:
@@ -72,31 +84,31 @@ class GeminiLLM(BaseLLM):
     ) -> str:
         """
         Generate text using Gemini API.
-        
-        Args:
-            prompt: Input prompt
-            max_tokens: Max tokens to generate
-            temperature: Sampling temperature
-            stop: Stop sequences (not directly supported, will filter output)
-            
-        Returns:
-            Generated text
         """
         try:
-            generation_config = genai.GenerationConfig(
-                max_output_tokens=max_tokens or self.config.max_tokens,
-                temperature=temperature if temperature is not None else self.config.temperature
-            )
-            
-            if stop:
-                generation_config.stop_sequences = stop
-            
-            response = self._model.generate_content(
-                prompt,
-                generation_config=generation_config
-            )
-            
-            return response.text.strip()
+            if self._use_new_api:
+                # New google.genai API
+                config = types.GenerateContentConfig(
+                    max_output_tokens=max_tokens or self.config.max_tokens,
+                    temperature=temperature if temperature is not None else self.config.temperature
+                )
+                
+                response = self._client.models.generate_content(
+                    model=self._model_name,
+                    contents=prompt,
+                    config=config
+                )
+                
+                return response.text.strip()
+            else:
+                # Old google.generativeai API
+                generation_config = {
+                    "max_output_tokens": max_tokens or self.config.max_tokens,
+                    "temperature": temperature if temperature is not None else self.config.temperature
+                }
+                
+                response = self._model.generate_content(prompt, generation_config=generation_config)
+                return response.text.strip()
             
         except Exception as e:
             return f"Error: {str(e)}"
@@ -108,18 +120,11 @@ class GeminiLLM(BaseLLM):
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None
     ) -> str:
-        """
-        Generate with system prompt.
-        
-        Gemini doesn't have explicit system prompts, so we prepend it.
-        """
+        """Generate with system prompt."""
         combined = f"{system_prompt}\n\n{prompt}"
         return self.generate(combined, max_tokens, temperature)
     
     def is_available(self) -> bool:
         """Check if Gemini API is available."""
-        try:
-            # Simple test
-            return self._api_key is not None
-        except:
-            return False
+        return self._api_key is not None
+
