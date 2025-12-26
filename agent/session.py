@@ -100,15 +100,33 @@ class SessionManager:
         # Ensure sessions directory exists
         self.SESSIONS_DIR.mkdir(exist_ok=True)
         
-        # Initialize orchestrator
-        from orchestrator import Orchestrator
-        self.orchestrator = Orchestrator(str(codebase_path), verbose=verbose)
+        # Initialize LLM for orchestrator brain
+        self.llm = self._init_llm()
+        
+        # Initialize SmartOrchestrator (with LLM brain)
+        from smart_orchestrator import SmartOrchestrator
+        self.orchestrator = SmartOrchestrator(
+            codebase_path=str(codebase_path),
+            llm=self.llm
+        )
         
         # Load or create session
         if session_file:
             self.load(session_file)
         else:
             self._prompt_session_choice()
+    
+    def _init_llm(self):
+        """Initialize LLM for orchestrator brain using context-os config."""
+        try:
+            # Use get_default_llm which tries Foundry -> Ollama -> Gemini
+            from llm import get_default_llm
+            llm = get_default_llm()
+            self.log(f"✅ LLM: {llm.provider_name}/{llm.model_name}")
+            return llm
+        except Exception as e:
+            self.log(f"⚠️ LLM init failed: {e}")
+            return None
     
     def _prompt_session_choice(self):
         """Ask user to continue old session or create new."""
@@ -139,7 +157,7 @@ class SessionManager:
         sessions = []
         for f in self.SESSIONS_DIR.glob("*.json"):
             try:
-                data = json.loads(f.read_text())
+                data = json.loads(f.read_text(encoding='utf-8'))
                 state = SessionState.from_dict(data)
                 if Path(state.codebase_path) == self.codebase_path:
                     sessions.append((f, state))
@@ -182,7 +200,7 @@ class SessionManager:
         if not file_path.exists():
             raise FileNotFoundError(f"Session not found: {path}")
         
-        data = json.loads(file_path.read_text())
+        data = json.loads(file_path.read_text(encoding='utf-8'))
         self.state = SessionState.from_dict(data)
         
         # Restore orchestrator state
@@ -204,12 +222,12 @@ class SessionManager:
         
         file_path = self.SESSIONS_DIR / f"{self.state.session_id}.json"
         
-        # Serialize PM result if exists
-        if self.orchestrator.shared.has("pm_result"):
+        # Serialize PM result if exists (check shared is initialized)
+        if self.orchestrator.shared and self.orchestrator.shared.has("pm_result"):
             pm_result = self.orchestrator.shared.get("pm_result")
             self.state.pm_result = asdict(pm_result)
         
-        file_path.write_text(json.dumps(self.state.to_dict(), indent=2, ensure_ascii=False))
+        file_path.write_text(json.dumps(self.state.to_dict(), indent=2, ensure_ascii=False), encoding='utf-8')
     
     def log(self, msg: str):
         """Print if verbose."""
@@ -293,14 +311,69 @@ class SessionManager:
         
         stage = self.state.current_stage
         
+        # If in PM stage or needs clarification - always send to PM
         if stage == "pm" or self.state.needs_clarification:
             self._run_pm_stage(user_input)
-        elif stage == "navigator":
+        else:
+            # Check if user is asking a new question or wants to continue
+            if self._is_new_question(user_input):
+                # User has a new question - send back to PM
+                print("   🔄 Detected new question, routing to PM...")
+                self.state.current_stage = "pm"
+                self._run_pm_stage(user_input)
+            elif user_input.lower() in ["", "continue", "next", "ok", "yes", "y"]:
+                # User wants to continue the pipeline
+                self._run_next_stage(stage)
+            else:
+                # Ambiguous - ask user
+                print(f"\n❓ Do you want to:")
+                print(f"   1. Ask PM about '{user_input[:30]}...' (type 'ask' or '1')")
+                print(f"   2. Continue to {stage} (type 'continue' or '2')")
+                choice = input("   Your choice: ").strip().lower()
+                
+                if choice in ["1", "ask", "pm", "question"]:
+                    self.state.current_stage = "pm"
+                    self._run_pm_stage(user_input)
+                else:
+                    self._run_next_stage(stage)
+    
+    def _is_new_question(self, text: str) -> bool:
+        """Check if user input is a new question (not continue command)."""
+        text_lower = text.lower().strip()
+        
+        # Keywords that indicate a question
+        question_indicators = [
+            "?", "có không", "là gì", "what", "how", "why", "where", "when",
+            "tại sao", "làm sao", "bao nhiêu", "có bao", "explain", "show",
+            "list", "tell me", "describe", "db", "database", "table"
+        ]
+        
+        # Keywords that indicate continue
+        continue_indicators = [
+            "continue", "next", "ok", "yes", "tiếp", "proceed", "go", "run"
+        ]
+        
+        # Check if it's a question
+        for indicator in question_indicators:
+            if indicator in text_lower:
+                return True
+        
+        # Check if it's a continue command
+        for indicator in continue_indicators:
+            if text_lower.startswith(indicator) or text_lower == indicator:
+                return False
+        
+        # Default: if it's more than a few words, probably a question
+        return len(text.split()) > 3
+    
+    def _run_next_stage(self, current_stage: str):
+        """Run the appropriate stage."""
+        if current_stage == "navigator":
             self._run_navigator_stage()
-        elif stage == "architect":
+        elif current_stage == "architect":
             self._run_architect_stage()
         else:
-            print(f"Stage {stage} not yet implemented in interactive mode.")
+            print(f"Stage {current_stage} not yet implemented.")
     
     def _run_pm_stage(self, user_input: str):
         """Run PM agent with user input."""
@@ -330,10 +403,17 @@ class SessionManager:
             if result.needs_clarification or not result.is_complete:
                 self.state.needs_clarification = True
                 print("\n⚠️ Please answer the clarification questions above.")
+            elif result.is_info_response:
+                # Informational response - stay at PM stage for more questions
+                self.state.needs_clarification = False
+                self.state.current_stage = "pm"  # Stay at PM for Q&A
+                print("\n✅ Answered! Feel free to ask more questions, or type 'build <feature>' to start development.")
             else:
+                # Feature request with complete PRD - can proceed to Navigator
                 self.state.needs_clarification = False
                 self.state.current_stage = "navigator"
-                print("\n✅ PM analysis complete! Type anything to continue to Navigator, or ask more questions.")
+                self.state.pm_result = result.__dict__  # Save for later
+                print("\n✅ PRD ready! Type 'continue' to proceed to Navigator, or ask more questions.")
             
             self._save()
             
@@ -392,16 +472,22 @@ class SessionManager:
         
         if result.requirements:
             print(f"\n📋 Requirements:")
-            for i, req in enumerate(result.requirements[:5], 1):
-                print(f"   {i}. {req[:80]}...")
+            for i, req in enumerate(result.requirements, 1):
+                print(f"   {i}. {req}")
+        
+        # Show answer for informational responses
+        if result.answer:
+            print(f"\n💬 Answer:")
+            print(result.answer)
         
         if result.related_features:
             print(f"\n🔗 Related:")
-            for f in result.related_features[:3]:
-                print(f"   • {f[:60]}...")
+            for f in result.related_features:
+                print(f"   • {f}")
         
-        if result.clarifications:
-            print(f"\n❓ Questions:")
+        # Only show as "Questions" if PM is actually asking for clarification
+        if result.clarifications and result.needs_clarification:
+            print(f"\n❓ Clarifying Questions:")
             for q in result.clarifications:
                 print(f"   • {q}")
 

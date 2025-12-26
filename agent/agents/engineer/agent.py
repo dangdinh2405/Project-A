@@ -282,19 +282,54 @@ Use the exact output format specified.
         return self._parse_changes(response)
     
     def _get_existing_code(self, file_paths: List[str]) -> str:
-        """Get existing code for files."""
+        """Get existing code for files using Context-OS."""
         if not self.facade:
-            return ""
+            raise RuntimeError(
+                "Engineer Agent requires ContextOSFacade.\n"
+                "Run: python scripts/prepare_context.py <path_to_codebase>"
+            )
+        
+        # Require compile_context
+        if not hasattr(self.facade, 'compile_context'):
+            raise RuntimeError(
+                "Engineer Agent requires compile_context method.\n"
+                "Ensure Context-OS is properly initialized."
+            )
         
         parts = []
+        
+        # Get task summary for better context compilation
+        task = ""
+        if self.shared and self.shared.has("pm_result"):
+            task = self.shared.get("pm_result").task_summary
+        
+        # Use compile_context for context
+        compiled = self.facade.compile_context(
+            query=task or "implementation",
+            agent_type="engineer",
+            budget=5000
+        )
+        if compiled.content:
+            parts.append("### Compiled Context")
+            parts.append(compiled.content[:3000])
+        
+        # Require find_imports
+        if not hasattr(self.facade, 'find_imports'):
+            raise RuntimeError(
+                "Engineer Agent requires find_imports method.\n"
+                "Ensure Context-OS graph is properly initialized."
+            )
+        
+        # Get file contents with imports
         for path in file_paths[:5]:  # Limit
-            try:
-                content = self.facade.get_file_content(path)
-                if content:
-                    parts.append(f"### {path}")
-                    parts.append(f"```python\n{content[:2000]}\n```")
-            except Exception:
-                pass
+            content = self.facade.get_file_content(path)
+            if content:
+                parts.append(f"### {path}")
+                parts.append(f"```python\n{content[:2000]}\n```")
+                
+                imports = self.facade.find_imports(path)
+                if imports:
+                    parts.append(f"Imports: {', '.join(imp.module for imp in imports[:10])}")
         
         return "\n\n".join(parts)
     

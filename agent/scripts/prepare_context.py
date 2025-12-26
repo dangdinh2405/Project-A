@@ -19,6 +19,13 @@ import time
 import argparse
 from pathlib import Path
 
+# Fix Windows console encoding for emojis
+if sys.platform == 'win32':
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+    except:
+        pass
+
 # Add context-os to path
 CONTEXT_OS_PATH = Path(__file__).parent.parent.parent / "context-os" / "src"
 sys.path.insert(0, str(CONTEXT_OS_PATH))
@@ -41,7 +48,7 @@ def prepare_context(
     """
     codebase = Path(codebase_path).resolve()
     output = Path(output_path).resolve() if output_path else codebase / ".context-os"
-    extensions = extensions or ['.py']
+    extensions = extensions or ['.py', '.js', '.jsx', '.ts', '.tsx', '.go', '.java']
     
     print("="*60)
     print("🚀 PREPARE CODEBASE CONTEXT")
@@ -223,7 +230,12 @@ def prepare_context(
             # Group nodes by module (directory)
             modules = {}
             for node in all_nodes:
-                module = Path(node.file_path).parent.name or "root"
+                try:
+                    rel_dir = Path(node.file_path).parent.relative_to(codebase)
+                    module = str(rel_dir) if str(rel_dir) != "." else "root"
+                except Exception:
+                    module = Path(node.file_path).parent.name or "root"
+                
                 if module not in modules:
                     modules[module] = {"nodes": [], "files": set()}
                 modules[module]["nodes"].append(node)
@@ -347,7 +359,7 @@ Examples:
     parser.add_argument(
         "--extensions", "-e",
         nargs="+",
-        default=[".py"],
+        default=None,
         help="File extensions to parse"
     )
     parser.add_argument(

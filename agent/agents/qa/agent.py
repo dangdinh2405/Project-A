@@ -436,12 +436,48 @@ class QAAgent(BaseAgent):
         test_results: List[TestResult],
         lint_errors: List[LintError]
     ) -> List[str]:
-        """Generate fix suggestions using LLM."""
+        """Generate fix suggestions using LLM with impact analysis."""
         if not self.llm:
-            return self._generate_basic_suggestions(test_results, lint_errors)
+            raise RuntimeError(
+                "QA Agent requires LLM for generating suggestions.\n"
+                "Ensure LLM is properly configured."
+            )
+        
+        if not self.facade:
+            raise RuntimeError(
+                "QA Agent requires ContextOSFacade.\n"
+                "Run: python scripts/prepare_context.py <path_to_codebase>"
+            )
+        
+        if not hasattr(self.facade, 'find_callers'):
+            raise RuntimeError(
+                "QA Agent requires find_callers method for impact analysis.\n"
+                "Ensure Context-OS graph is properly initialized."
+            )
         
         # Build context
         issues = []
+        impact_context = ""
+        
+        # Add impact analysis for failed tests using Context-OS
+        failed_functions = set()
+        for t in test_results:
+            if not t.passed and t.test_name:
+                # Extract function name from test path
+                func_name = t.test_name.split("::")[-1]
+                failed_functions.add(func_name)
+        
+        # Find who calls the failed functions for impact analysis
+        impact_parts = []
+        for func in list(failed_functions)[:3]:  # Limit
+            callers = self.facade.find_callers(func)
+            if callers:
+                caller_names = [c.name for c in callers[:5] if hasattr(c, 'name')]
+                if caller_names:
+                    impact_parts.append(f"- {func} is called by: {', '.join(caller_names)}")
+        
+        if impact_parts:
+            impact_context = "### Impact Analysis\n" + "\n".join(impact_parts)
         
         for t in test_results:
             if not t.passed:
@@ -461,6 +497,8 @@ class QAAgent(BaseAgent):
 
 ## Issues Found
 {chr(10).join(issues)}
+
+{impact_context}
 
 For each issue, provide a specific suggestion to fix it.
 Format: One suggestion per line, starting with the file and action needed.

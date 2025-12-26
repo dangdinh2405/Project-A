@@ -135,6 +135,7 @@ class ContextOSFacade:
         self._context_compiler = None
         self._embedder = None
         self._ast_parser = None
+        self._meta_rag = None  # Meta-RAG retriever
         
         if auto_init:
             self._init_components()
@@ -188,6 +189,30 @@ class ContextOSFacade:
             
             self._ast_parser = ASTParser()
 
+            # Initialize Meta-RAG retriever
+            try:
+                from retrieval import HybridRetriever, get_reranker, QueryExpander
+                from enhanced import UncertaintyDetector
+                from meta_rag import MetaRAGRetriever, QueryDecomposer, ReflectionAgent
+                
+                # Create hybrid retriever
+                self._hybrid_retriever = HybridRetriever(
+                    vector_store=self._vector_store,
+                    graph_store=self._graph_store
+                )
+                
+                # Create Meta-RAG
+                self._meta_rag = MetaRAGRetriever(
+                    hybrid_retriever=self._hybrid_retriever,
+                    decomposer=QueryDecomposer(),
+                    reflection=ReflectionAgent(),
+                    uncertainty=UncertaintyDetector(),
+                    reranker=get_reranker(),
+                    expander=QueryExpander()
+                )
+            except Exception as e:
+                print(f"[ContextOSFacade] Meta-RAG not available: {e}")
+                self._meta_rag = None
             
         except ImportError as e:
             print(f"[ContextOSFacade] Warning: Some components not available: {e}")
@@ -966,5 +991,203 @@ class ContextOSFacade:
                 "modules": idx_stats.get("module_count", 0),
                 "total_nodes": idx_stats.get("total_nodes", 0),
             })
+        elif self._vector_store:
+            # Fallback: count from vector store
+            try:
+                count = self._vector_store.count()
+                stats["total_nodes"] = count
+                stats["modules"] = 0
+            except:
+                stats["total_nodes"] = 0
+                stats["modules"] = 0
+        
+        stats["meta_rag_available"] = self._meta_rag is not None
         
         return stats
+    
+    # ========== META-RAG RETRIEVAL ==========
+    
+    def meta_search(
+        self, 
+        query: str, 
+        verbose: bool = False
+    ) -> "MetaRAGResult":
+        """
+        Perform Meta-RAG retrieval with iterative refinement.
+        
+        Features:
+        - Query decomposition for complex queries
+        - Self-reflection loop for low confidence results
+        - Cross-encoder reranking
+        - Confidence scoring
+        
+        Args:
+            query: Search query
+            verbose: Print progress
+            
+        Returns:
+            MetaRAGResult with results, confidence, and metadata
+            
+        Example:
+            result = facade.meta_search("How does auth work and where is it used?")
+            print(f"Confidence: {result.confidence.overall}")
+            print(f"Iterations: {result.iterations}")
+            for r in result.results[:5]:
+                print(f"  - {r.name}: {r.score:.2f}")
+        """
+        if not self._meta_rag:
+            raise RuntimeError("Meta-RAG not initialized. Missing dependencies.")
+        
+        self._meta_rag.config.verbose = verbose
+        return self._meta_rag.retrieve(query)
+    
+    def smart_search(
+        self, 
+        query: str, 
+        confidence_threshold: float = 0.7,
+        max_iterations: int = 3
+    ) -> List[SearchResult]:
+        """
+        Smart search with automatic refinement until confident.
+        
+        Args:
+            query: Search query
+            confidence_threshold: Minimum acceptable confidence
+            max_iterations: Maximum refinement attempts
+            
+        Returns:
+            List of search results
+        """
+        if not self._meta_rag:
+            # Fallback to basic search
+            return self.search_code(query)
+        
+        # Configure
+        self._meta_rag.config.confidence_threshold = confidence_threshold
+        self._meta_rag.config.max_iterations = max_iterations
+        
+        result = self._meta_rag.retrieve(query)
+        return result.results
+    
+    def search_with_reflection(
+        self, 
+        query: str
+    ) -> tuple:
+        """
+        Search with full reflection log.
+        
+        Returns:
+            Tuple of (results, confidence, reflection_log)
+        """
+        if not self._meta_rag:
+            results = self.search_code(query)
+            return results, None, []
+        
+        result = self._meta_rag.retrieve(query)
+        return result.results, result.confidence, result.reflection_log
+    
+    def is_meta_rag_available(self) -> bool:
+        """Check if Meta-RAG is available."""
+        return self._meta_rag is not None
+    
+    # ═══════════════════════════════════════════════════════════════════
+    # Database Context Methods
+    # ═══════════════════════════════════════════════════════════════════
+    
+    def get_database_context(
+        self,
+        credentials: "DatabaseCredentials",
+        force_refresh: bool = False,
+        llm=None
+    ) -> "DatabaseContext":
+        """
+        Get database context with schema and LLM summaries.
+        
+        Caches result to .context-os/db_context.json.
+        
+        Args:
+            credentials: Database connection credentials
+            force_refresh: If True, ignore cache and re-fetch
+            llm: LLM instance for generating summaries
+            
+        Returns:
+            DatabaseContext with schema, relationships, and summaries
+            
+        Raises:
+            AuthenticationError: Wrong password
+            ConnectionError: Timeout or unreachable
+        """
+        from database import (
+            DatabaseConnector, 
+            SchemaExtractor, 
+            SchemaSummarizer,
+            DatabaseContext
+        )
+        from datetime import datetime
+        
+        # Check cache first
+        cache_path = self.db_path / "db_context.json"
+        
+        if cache_path.exists() and not force_refresh:
+            cached = DatabaseContext.load_from_file(str(cache_path))
+            if cached:
+                print(f"📂 Loaded DB context from cache")
+                return cached
+        
+        # Connect to database
+        print(f"🔌 Connecting to {credentials.db_type.value}://{credentials.host}...")
+        connector = DatabaseConnector(credentials)
+        connector.connect()
+        
+        try:
+            # Extract schema
+            print("📊 Extracting schema...")
+            extractor = SchemaExtractor(connector)
+            schema_data = extractor.extract_full_schema()
+            
+            # Summarize with LLM
+            print("🧠 Generating summaries...")
+            summarizer = SchemaSummarizer(llm)
+            summaries = summarizer.summarize_schema(
+                schema_data["tables"],
+                schema_data.get("relationships", [])
+            )
+            er_description = summarizer.generate_er_description(
+                schema_data["tables"],
+                schema_data.get("relationships", [])
+            )
+            
+            # Create context
+            db_context = DatabaseContext(
+                db_type=credentials.db_type.value,
+                database_name=credentials.database,
+                tables=schema_data["tables"],
+                relationships=schema_data.get("relationships", []),
+                indexes=schema_data.get("indexes", []),
+                table_summaries=summaries,
+                er_description=er_description,
+                key_patterns=schema_data.get("key_patterns", []),
+                cached_at=datetime.now().isoformat()
+            )
+            
+            # Save to cache
+            db_context.save_to_file(str(cache_path))
+            print(f"✅ DB context cached: {len(db_context.tables)} tables")
+            
+            return db_context
+            
+        finally:
+            connector.disconnect()
+    
+    def is_db_context_cached(self) -> bool:
+        """Check if database context is cached."""
+        cache_path = self.db_path / "db_context.json"
+        return cache_path.exists()
+    
+    def load_cached_db_context(self) -> "Optional[DatabaseContext]":
+        """Load database context from cache if exists."""
+        from database import DatabaseContext
+        cache_path = self.db_path / "db_context.json"
+        if cache_path.exists():
+            return DatabaseContext.load_from_file(str(cache_path))
+        return None

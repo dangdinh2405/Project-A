@@ -167,11 +167,23 @@ class NavigatorAgent(BaseAgent):
         return result
     
     def _search_code(self, query: str, limit: int = 20) -> List[Any]:
-        """Search codebase for query."""
+        """Search codebase for query using Meta-RAG."""
         if not self.facade:
-            return []
+            raise RuntimeError(
+                "Navigator Agent requires ContextOSFacade.\n"
+                "Run: python scripts/prepare_context.py <path_to_codebase>"
+            )
         
-        return self.facade.search_code(query, limit=limit)
+        # Require meta_search
+        if not hasattr(self.facade, 'is_meta_rag_available') or not self.facade.is_meta_rag_available():
+            raise RuntimeError(
+                "Navigator Agent requires Meta-RAG to be available.\n"
+                "Ensure all Context-OS dependencies are installed."
+            )
+        
+        result = self.facade.meta_search(query)
+        self.log(f"Meta-RAG search: confidence={result.confidence.overall:.2f}, iterations={result.iterations}")
+        return result.results[:limit]
     
     def _get_relationships(
         self, 

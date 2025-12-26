@@ -9,7 +9,7 @@ Provides pluggable LLM backends:
 
 from .base import BaseLLM, LLMConfig
 from .foundry import FoundryLLM
-from .factory import create_llm, LLMProvider
+from .factory import create_llm, LLMProvider, get_default_llm
 
 __all__ = [
     "BaseLLM",
@@ -17,4 +17,5 @@ __all__ = [
     "FoundryLLM",
     "create_llm",
     "LLMProvider",
+    "get_default_llm",
 ]

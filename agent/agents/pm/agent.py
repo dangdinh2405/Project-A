@@ -20,15 +20,25 @@ class PMResult:
     task_summary: str
     requirements: List[str]
     acceptance_criteria: List[str]
-    scope: str  # small/medium/large
+    scope: str  # small/medium/large/info
     estimated_effort: str
     clarifications: List[str] = field(default_factory=list)
     related_features: List[str] = field(default_factory=list)
     needs_clarification: bool = False  # True if ambiguous request
+    answer: str = ""  # Direct answer for informational questions
+    
+    @property
+    def is_info_response(self) -> bool:
+        """Check if this is an informational response (not a PRD)."""
+        return self.scope == "info" or bool(self.answer)
     
     @property
     def is_complete(self) -> bool:
         """Check if PRD is complete enough to proceed."""
+        # Info responses are always "complete" (they answered the question)
+        if self.is_info_response:
+            return True
+        
         return (
             len(self.requirements) >= 1 and 
             not self.needs_clarification and
@@ -74,10 +84,13 @@ Your responsibilities:
 2. Break down requirements into clear, actionable items
 3. Define acceptance criteria for success
 4. Estimate scope and complexity
-5. **ASK CLARIFYING QUESTIONS** if the request is ambiguous
+5. Answer informational questions about the codebase and database
+6. **ASK CLARIFYING QUESTIONS** if the request is ambiguous
 
 IMPORTANT RULES:
+- If the user is asking a QUESTION about the codebase/database → Use ANSWER section to provide info
 - If the request is UNCLEAR or AMBIGUOUS → Set NEEDS_CLARIFICATION: yes and list your questions
+- If the user partialy answered previous clarifications → CHECK if you still need more info. If yes, ask the REMAINING questions.
 - If the feature ALREADY EXISTS in the codebase → Explain this and ask what specifically to add/modify
 - Focus on the WHAT, not the HOW (that's for Architect/Engineer)
 - Be specific about expected behaviors
@@ -85,13 +98,14 @@ IMPORTANT RULES:
 
 Output format:
 You must respond in a structured format with these sections:
-- SUMMARY: One paragraph describing the task
-- SCOPE: small/medium/large
+- SUMMARY: One paragraph describing the task OR answer
+- SCOPE: small/medium/large (use "info" for informational questions)
 - NEEDS_CLARIFICATION: yes/no
-- REQUIREMENTS: Numbered list of specific requirements (leave empty if needs clarification)
-- ACCEPTANCE_CRITERIA: List of testable criteria (leave empty if needs clarification)
+- ANSWER: Direct answer if user asked an informational question (OMIT if not applicable)
+- REQUIREMENTS: Numbered list of specific requirements (OMIT for info questions or if strictly clarifying)
+- ACCEPTANCE_CRITERIA: List of testable criteria (OMIT depending on context)
 - RELATED_FEATURES: Existing features that might be affected
-- CLARIFICATIONS: Questions if anything is unclear (IMPORTANT if NEEDS_CLARIFICATION is yes)
+- CLARIFICATIONS: Questions if anything is unclear
 """
 
 
@@ -197,16 +211,27 @@ class PMAgent(BaseAgent):
             except Exception as e2:
                 raise ValueError(f"Failed to get codebase context: {e2}")
         
+        # Get database context if available
+        db_context_str = ""
+        if self.shared and self.shared.has("db_context"):
+            db_context = self.shared.get("db_context")
+            if db_context:
+                db_context_str = f"""
+## Database Context
+{db_context.to_context_string(max_tables=15) if hasattr(db_context, 'to_context_string') else str(db_context)}
+"""
+                self.log(f"DB context: {len(db_context.tables) if hasattr(db_context, 'tables') else 'N/A'} tables")
+        
         # Build prompt
         prompt = f"""{PM_SYSTEM_PROMPT}
 
 ## Codebase Context
 {codebase_context}
-
+{db_context_str}
 ## User Request
 {user_request}
 
-Analyze this request considering the existing codebase. Provide:
+Analyze this request considering the existing codebase and database schema. Provide:
 1. SUMMARY: Clear description of what needs to be done
 2. SCOPE: small (few hours) / medium (1-2 days) / large (3+ days)
 3. REQUIREMENTS: Specific, numbered requirements
@@ -214,7 +239,12 @@ Analyze this request considering the existing codebase. Provide:
 5. RELATED_FEATURES: Existing code that might be affected or reused
 6. CLARIFICATIONS: Questions if anything is unclear
 
-Be thorough but concise. Focus on WHAT, not HOW.
+If the user is asking about the DATABASE:
+- Describe what tables/data exist
+- Explain relationships between tables
+- Answer their specific question about the DB
+
+Be thorough but concise. Focus on WHAT, not HOW. Recall: Omit ANSWER if not asked a question.
 """
         
         # Generate analysis
@@ -267,15 +297,15 @@ Be thorough but concise. Focus on WHAT, not HOW.
         acceptance_criteria = []
         related_features = []
         clarifications = []
+        answer = ""  # For informational responses
         
         current_section = None
         needs_clarification = False
         
         for line in lines:
             line = line.strip()
-            line_upper = line.upper().lstrip('#').strip()  # Remove # and whitespace for comparison
-            
-            # Detect sections (handles: SUMMARY, # SUMMARY, ## SUMMARY, SUMMARY: inline content)
+            # Remove markdown formatting: #, -, *, •
+            line_upper = line.upper().lstrip('#-*• ').strip()
             if line_upper.startswith("SUMMARY"):
                 current_section = "summary"
                 # Check for inline content after colon
@@ -296,6 +326,11 @@ Be thorough but concise. Focus on WHAT, not HOW.
                     scope = "small"
                 elif "large" in line.lower():
                     scope = "large"
+                elif "info" in line.lower():
+                    scope = "info"
+                continue
+            elif line_upper.startswith("ANSWER"):
+                current_section = "answer"
                 continue
             elif line_upper.startswith("REQUIREMENT"):
                 current_section = "requirements"
@@ -321,6 +356,8 @@ Be thorough but concise. Focus on WHAT, not HOW.
                     scope = "small"
                 elif "large" in line.lower():
                     scope = "large"
+            elif current_section == "answer":
+                answer += line + "\n"
             elif current_section == "requirements":
                 # Remove numbering
                 clean = line.lstrip('0123456789.-) ')
@@ -346,22 +383,24 @@ Be thorough but concise. Focus on WHAT, not HOW.
                 f"Response: {response[:200]}..."
             )
         
-        # Allow empty requirements if needs_clarification
-        if not requirements and not needs_clarification:
+        # Allow empty requirements if needs_clarification OR it's an info response
+        is_info_response = scope == "info" or bool(answer.strip())
+        if not requirements and not needs_clarification and not is_info_response:
             raise RuntimeError(
                 f"LLM response missing requirements. Cannot generate PRD.\n"
                 f"Parsed summary: {summary[:100]}"
             )
         
-        # Normalize scope (default to medium if unclear)
-        if scope not in ["small", "medium", "large"]:
+        # Normalize scope (default to medium if unclear, but allow "info")
+        if scope not in ["small", "medium", "large", "info"]:
             scope = "medium"
         
         # Estimate effort based on scope
         effort_map = {
             "small": "Few hours",
             "medium": "1-2 days",
-            "large": "3+ days"
+            "large": "3+ days",
+            "info": "N/A (informational)"
         }
         
         # If needs clarification, set effort as "TBD"
@@ -377,7 +416,8 @@ Be thorough but concise. Focus on WHAT, not HOW.
             estimated_effort=effort,
             clarifications=clarifications,
             related_features=related_features,
-            needs_clarification=needs_clarification
+            needs_clarification=needs_clarification,
+            answer=answer.strip()
         )
     
     def clarify(self, questions: List[str]) -> str:
